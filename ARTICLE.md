@@ -42,8 +42,36 @@ which is precisely the unit that must apply once:
 - Same `_id@_rev`, different payload: something is wrong upstream.
   Return 409 loudly instead of silently overwriting.
 
-Record the key before applying, so 20 concurrent copies of the same
-delivery collapse to a single apply — tested, not asserted.
+Collapse concurrent copies onto one in-flight attempt, so 20 copies
+of the same delivery produce a single apply — tested, not asserted.
+
+## The trap inside the dedupe gate: record after success
+
+The obvious implementation records the key, then applies. If the apply
+throws — search index down, downstream timeout — the redelivery now
+hits the recorded key and returns 200 without doing anything. The
+update is lost, silently, and every counter looks healthy. The sample
+records the key only after a successful apply and returns a retryable
+500 on failure, so Sanity's retry actually retries. Concurrent copies
+collapse onto the single in-flight attempt instead of racing the map.
+Three tests pin this down: failure returns 500, the redelivery then
+applies, and only the redelivery after success is a no-op. Malformed
+JSON and a projection that forgot `_rev` get a loud 400 rather than a
+crash or a dedupe key of `undefined@undefined`. Secret rotation is
+the same shape of problem: accept the old and new secret side by side
+while you roll the webhook config, then drop the old one.
+
+## Failure modes at a glance
+
+| Delivery | Gate decision | Result |
+|---|---|---|
+| First, valid | verify, fresh, unseen key | apply, record key |
+| Redelivery, same revision | seen key, same payload | 200 no-op |
+| New revision | unseen key | apply |
+| Tampered / re-serialized body | signature fails | 401 |
+| Captured, replayed late | stale timestamp | 401 |
+| Apply throws downstream | key not recorded | 500, redelivery retries |
+| Same key, different payload | conflict | 409, page a human |
 
 ## Honest limits
 
@@ -55,10 +83,11 @@ project; wire your real secret from sanity.io/manage, keep it out of
 git, and point a real GROQ-powered webhook at the handler to watch a
 publish flow through all three gates.
 
-Nine tests cover the path: valid delivery, redelivery no-op, new
+Fifteen tests cover the path: valid delivery, redelivery no-op, new
 revision, tampered body, stale timestamp, missing signature,
-re-serialized JSON, key conflict, and the concurrent burst. Run them
-with `npm install && npm test`.
+re-serialized JSON, key conflict, the concurrent burst, apply-failure
+retry, malformed JSON, a projection missing `_rev`, and secret
+rotation. Run them with `npm install && npm test`.
 
 ## The production store: let the database arbitrate
 
@@ -88,9 +117,11 @@ same transaction as the insert so a crash cannot record-then-lose the
 apply. If no row comes back, another delivery already handled this
 revision — compare the stored hash with yours: equal means redelivery
 (return 200), different means the same revision arrived with different
-content, which should page a human, not overwrite quietly. Redis
-`SET key NX` with a TTL works the same way for cache-shaped systems;
-the pattern is identical, only the arbiter changes.
+content, which should page a human, not overwrite quietly. Any store with an atomic claim works the same way — Redis
+`SET key NX` with a TTL for cache-shaped systems, a DynamoDB
+conditional put, a unique index anywhere. Postgres is the worked
+example, not a requirement: the pattern is identical, only the
+arbiter changes.
 
 ## Watching duplicates instead of fearing them
 

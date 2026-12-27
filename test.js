@@ -41,5 +41,34 @@ const body3 = JSON.stringify({_id: 'post-2', _type: 'post', _rev: 'rev1', title:
 const results = await Promise.all(Array.from({length: 20}, async () => receive(body3, await sign(body3))))
 check('20 concurrent deliveries apply once', applied.filter(p => p._id === 'post-2').length === 1)
 
+
+// --- hardening: failure must stay retryable, bad input must not crash ---
+let failOnce = true
+const applied2 = []
+const receive2 = createReceiver({secret, apply: async p => {
+  if (failOnce) { failOnce = false; throw new Error('downstream down') }
+  applied2.push(p)
+}})
+const body4 = JSON.stringify({_id: 'post-3', _type: 'post', _rev: 'rev1', title: 'Retry me'})
+r = await receive2(body4, await sign(body4))
+check('apply failure returns retryable 500', r.status === 500 && applied2.length === 0)
+r = await receive2(body4, await sign(body4))
+check('redelivery after failure applies (not lost)', r.result === 'applied' && applied2.length === 1)
+r = await receive2(body4, await sign(body4))
+check('redelivery after success is no-op', r.result === 'duplicate-noop' && applied2.length === 1)
+
+const badJson = 'not-json{'
+r = await receive(badJson, await sign(badJson))
+check('malformed JSON rejected 400, no crash', r.status === 400)
+
+const noRev = JSON.stringify({_id: 'post-9', _type: 'post', title: 'No rev'})
+r = await receive(noRev, await sign(noRev))
+check('missing _rev in projection rejected 400', r.status === 400)
+
+const receiveRot = createReceiver({secret: ['old-secret', secret], apply: async p => applied.push(p)})
+const body5 = JSON.stringify({_id: 'post-4', _type: 'post', _rev: 'rev1', title: 'Rotated'})
+r = await receiveRot(body5, await encodeSignatureHeader(body5, Date.now(), 'old-secret'))
+check('secret rotation: old secret still verifies', r.result === 'applied')
+
 console.log(`${pass}/${pass + fail} PASS`)
 process.exit(fail ? 1 : 0)
