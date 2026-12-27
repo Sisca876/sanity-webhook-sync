@@ -1,105 +1,144 @@
-# Your Sanity webhook fired twice. Your sync shouldn't.
+# How to Make a Sanity Webhook Receiver Safe to Retry, Restart, and Reorder
 
 You publish a post in Sanity Studio. Your webhook fires, your handler
 updates the search index — and then the same delivery arrives again.
-Nothing is broken: Sanity webhooks use at-least-once delivery, with
+Nothing is broken: Sanity webhooks use at-least-once delivery with
 retries, because losing a content change is worse than repeating one.
-The bug is in handlers that assume exactly-once. This guide builds a
-receiver where a repeat is harmless.
+The bug is in receivers that assume exactly-once. This tutorial builds
+a Node.js receiver where a repeat, a late older revision, and a restart
+of your own process are all harmless, and proves each case with a test
+you can run.
 
-## Gate 1: verify, on the raw body
+## Prerequisites
+
+- Node.js 22 or newer (the durable store uses the built-in
+  `node:sqlite`; the receiver itself needs Node 18+ for
+  `@sanity/webhook` v4).
+- A Sanity project with a GROQ-powered webhook, if you want to point a
+  real delivery at the receiver. The tests do not need one: they sign
+  payloads locally with a test secret.
+- The webhook secret from sanity.io/manage, kept in an environment
+  variable, never in git.
+
+Your GROQ projection must include `_id`, `_rev`, and `_updatedAt`.
+Without `_id` and `_rev` the receiver cannot name the revision it is
+applying; without `_updatedAt` it cannot order revisions.
+
+## Tested environment
+
+| Component | Configuration |
+|---|---|
+| Runtime | Node.js v24.22.1 (local), Node 22 (CI) |
+| Signature helper | `@sanity/webhook` 4.0.4 |
+| Durable store | `node:sqlite` (built in, no extra dependency) |
+| Testing date | 27 December 2026 |
+| Source | https://github.com/Sisca876/sanity-webhook-sync |
+| Result | `npm test` — 30/30 PASS, captured in `TEST-OUTPUT.txt` |
+
+Honest scope: this is a self-initiated sample, not client work. No live
+Sanity project was connected during testing; deliveries were signed
+locally exactly as Sanity signs them, and the HTTP tests run over a
+real local server. Wiring a real project is the one step left to you.
+
+## Architecture
+
+```
+Sanity publish
+  -> POST /webhook (raw body, sanity-webhook-signature header)
+  -> Gate 1 verify signature on raw bytes
+  -> Gate 2 reject stale timestamp (> 5 minutes)
+  -> Gate 3 dedupe on _id@_rev + skip older _updatedAt
+  -> atomic claim in durable store (lease)
+  -> your apply() — search index, cache, downstream API
+```
+
+Each gate returns a deliberate status: 401 for unverifiable or stale
+deliveries, 400 for malformed payloads, 409 when the same revision
+arrives with different content, 503 when another process is mid-apply
+(retryable), 500 when your apply throws (retryable), and 200 for both
+"applied" and "safely skipped", so Sanity stops retrying work that is
+done or deliberately ignored.
+
+## Implementation
+
+### 1. Verify on the raw body
 
 Sanity signs deliveries when you set a secret. The
-`sanity-webhook-signature` header carries a timestamp and an
-HMAC-SHA256 over `timestamp.rawBody`. Use the official helper and feed
-it the exact bytes you received:
+`sanity-webhook-signature` header carries a millisecond timestamp and
+an HMAC-SHA256 over `timestamp.rawBody`. Use the official helper and
+feed it the exact bytes you received (`handler.js`):
 
 ```js
 import {isValidSignature} from '@sanity/webhook'
 const valid = await isValidSignature(rawBody, signatureHeader, secret)
 ```
 
-The classic failure: a framework parses JSON first, you re-serialize
-it, and verification fails on every legitimate delivery — whitespace
-changed, so the HMAC changed. Read the body as text, verify, then
-parse. One of the sample's tests proves this trap: the same payload
-pretty-printed fails verification, as it should.
+Expected result: `true` for a genuine delivery, `false` for a tampered
+one. Verify by running the test suite below — "tampered body rejected
+401" and "re-serialized JSON fails raw-body verify" pin this down.
 
-## Gate 2: freshness
+### 2. Reject stale timestamps
 
 A valid signature on an old request is still a replay risk. The header
 timestamp is in milliseconds; reject anything older than five minutes.
 A captured delivery then has a short, useless life.
 
-## Gate 3: dedupe on `_id@_rev`
+### 3. Dedupe on `_id@_rev`, and record only after success
 
-Your GROQ projection decides what the payload carries — include `_id`
-and `_rev`. Together they name one exact revision of one document,
-which is precisely the unit that must apply once:
+Together, `_id` and `_rev` name one exact revision of one document —
+precisely the unit that must apply once:
 
 - Same `_id@_rev`, same payload: redelivery. Return 200, do nothing.
 - Same `_id`, new `_rev`: a real edit. Apply it.
 - Same `_id@_rev`, different payload: something is wrong upstream.
-  Return 409 loudly instead of silently overwriting.
-
-Collapse concurrent copies onto one in-flight attempt, so 20 copies
-of the same delivery produce a single apply — tested, not asserted.
-
-## The trap inside the dedupe gate: record after success
+  Return 409 instead of silently overwriting.
 
 The obvious implementation records the key, then applies. If the apply
-throws — search index down, downstream timeout — the redelivery now
-hits the recorded key and returns 200 without doing anything. The
-update is lost, silently, and every counter looks healthy. The sample
-records the key only after a successful apply and returns a retryable
-500 on failure, so Sanity's retry actually retries. Concurrent copies
-collapse onto the single in-flight attempt instead of racing the map.
-Three tests pin this down: failure returns 500, the redelivery then
-applies, and only the redelivery after success is a no-op. Malformed
-JSON and a projection that forgot `_rev` get a loud 400 rather than a
-crash or a dedupe key of `undefined@undefined`. Secret rotation is
-the same shape of problem: accept the old and new secret side by side
-while you roll the webhook config, then drop the old one.
+throws — search index down, downstream timeout — the redelivery hits
+the recorded key and returns 200 without doing anything. The update is
+lost, silently, and every counter looks healthy. Record the key only
+after a successful apply and return a retryable 500 on failure, so
+Sanity's retry actually retries. Concurrent copies collapse onto one
+in-flight attempt: 20 copies of the same delivery produce a single
+apply. A negative-control test proves the naive record-first handler
+really does lose the update.
 
-## Failure modes at a glance
+### 4. Skip revisions that arrive out of order
 
-| Delivery | Gate decision | Result |
-|---|---|---|
-| First, valid | verify, fresh, unseen key | apply, record key |
-| Redelivery, same revision | seen key, same payload | 200 no-op |
-| New revision | unseen key | apply |
-| Tampered / re-serialized body | signature fails | 401 |
-| Captured, replayed late | stale timestamp | 401 |
-| Apply throws downstream | key not recorded | 500, redelivery retries |
-| Same key, different payload | conflict | 409, page a human |
+At-least-once delivery can also reorder. If revision B (10:05) lands
+before revision A (10:00), dedupe alone applies A second and your
+index serves stale content with no error anywhere. Track the newest
+applied `_updatedAt` per document and skip, with 200, any revision
+older than it. Equal timestamps still apply, because `_rev` differs
+and ordering within the same second is unknowable. A missing
+`_updatedAt` applies as before: a projection you cannot order should
+degrade to dedupe-only, not to dropping content. Handling is
+serialized per document so the stale check always sees completed
+applies.
 
-## Honest limits
+### 5. Persist the store, and claim atomically
 
-The default dedupe store is an in-memory map: single process, gone on
-restart. The repo also ships `store.js`, a durable store on Node's
-built-in SQLite (`node:sqlite`, no extra dependency) behind the same
-interface — seen keys and newest-applied timestamps survive a restart,
-and three tests prove it by closing and reopening the store. SQLite is
-single-writer, so multi-process production still needs the database to
-arbitrate — a unique constraint on `(_id, _rev)`, insert-first, apply
-only if your insert won. The sample also uses a local test secret and no live Sanity
-project; wire your real secret from sanity.io/manage, keep it out of
-git, and point a real GROQ-powered webhook at the handler to watch a
-publish flow through all three gates.
+Deploys restart your receiver, and Sanity's retry schedule does not
+care. With an in-memory store, the first redelivery after a restart
+looks brand new and applies again — the exact duplicate this guide
+exists to prevent, scheduled by your own deploy pipeline. The repo
+ships `store.js`, a durable store on Node's built-in SQLite behind the
+same interface: seen keys and newest-applied timestamps survive a
+restart, proven by tests that close and reopen the store.
 
-Twenty-six tests cover the path: valid delivery, redelivery no-op, new
-revision, tampered body, stale timestamp, missing signature,
-re-serialized JSON, key conflict, the concurrent burst, apply-failure
-retry, malformed JSON, a projection missing `_rev`, and secret
-rotation, out-of-order revisions, end-to-end HTTP, and restart
-durability, and a negative control proving the naive
-record-before-apply handler really does lose the update. Run them with `npm install && npm test`.
+Record-after-success has one remaining hole: two processes can both
+pass the dedupe check before either records, and a process can crash
+after claiming work but before finishing it. The durable store closes
+both with a pending claim. Before applying, the receiver atomically
+inserts a `pending` claim for `_id@_rev`; exactly one process wins.
+Losers get a retryable 503 — not a no-op, because the winner might
+still fail. If the winner crashes mid-apply, its claim carries a
+lease: after it expires, the next redelivery reclaims the key and
+applies, instead of the update being blocked forever by a dead
+process.
 
-## The production store: let the database arbitrate
-
-Swapping the in-memory map for a database is one table and one
-statement. The unique constraint is the lock; there is no
-check-then-insert race to lose:
+For multi-process production, let your database arbitrate the same
+way — a unique constraint is the lock, with no check-then-insert race:
 
 ```sql
 CREATE TABLE processed_revisions (
@@ -119,87 +158,135 @@ RETURNING document_id;
 ```
 
 If a row comes back, you won the race: apply the sync, ideally in the
-same transaction as the insert so a crash cannot record-then-lose the
-apply. If no row comes back, another delivery already handled this
-revision — compare the stored hash with yours: equal means redelivery
-(return 200), different means the same revision arrived with different
-content, which should page a human, not overwrite quietly. Any store with an atomic claim works the same way — Redis
-`SET key NX` with a TTL for cache-shaped systems, a DynamoDB
-conditional put, a unique index anywhere. Postgres is the worked
-example, not a requirement: the pattern is identical, only the
-arbiter changes.
+same transaction. If no row comes back, compare the stored hash:
+equal means redelivery (200), different means the same revision
+arrived with different content, which should page a human. Redis
+`SET key NX` or a DynamoDB conditional put play the same role;
+Postgres is the worked example, not a requirement.
 
-## Watching duplicates instead of fearing them
+### 6. Run the deployable server
 
-Duplicates are normal traffic, so count them. Three counters tell you
-the system is healthy: deliveries received, deliveries applied, and
-deliveries deduplicated. Received minus applied should roughly equal
-deduplicated; if applied ever exceeds distinct revisions, your gate
-has a hole. A rising deduplicated rate usually means downstream
-timeouts are causing retries — fix the slow handler, not the webhook.
-Log `_id`, `_rev`, and the gate decision on every delivery; when an
-editor asks "why didn't my change sync?", that log is the answer in
-one grep.
+`server.js` is a dependency-free Node HTTP receiver that reads the raw
+stream untouched. Set the secret and start it:
 
-## Where this fits
+```bash
+SANITY_WEBHOOK_SECRET=your_secret node server.js
+```
 
-None of this replaces Sanity's own webhook configuration — the GROQ
-filter should still fire only for changes you care about, and the
-projection should carry only what the handler needs. The three gates
-are what make the receiving side safe to retry, redeploy, and scale
-past one process. At-least-once delivery is a feature; idempotent
-handlers are how you collect on it.
+Expected output: `listening on /webhook`. Point your Sanity webhook at
+`POST /webhook` on that host. The secret in `.env.example` is a
+placeholder — replace it with the real value from sanity.io/manage and
+keep the real value out of git.
 
-## Duplicates are not the only disorder: revisions can arrive out of order
+## Verification
 
-At-least-once delivery can also reorder. If revision B (10:05) lands
-before revision A (10:00), dedupe alone happily applies A second and
-your index now serves stale content with no error anywhere. The fix
-needs one more field in the GROQ projection — `_updatedAt` — and one
-rule: track the newest applied `_updatedAt` per document, and skip
-(with 200, so Sanity stops retrying) any revision older than it.
-Equal timestamps still apply, because `_rev` differs and ordering
-within the same second is unknowable; a missing `_updatedAt` applies
-as before, because a projection you cannot order should degrade to
-dedupe-only, not to dropping content. Serialize handling per
-document so the stale check always sees completed applies, even when
-two revisions arrive concurrently. In production the same rule is a
-conditional update: `... WHERE document_id = $1 AND updated_at <= $2`.
+Run the full suite from a clean checkout:
 
-The repo also ships `server.js`: a dependency-free Node HTTP receiver
-that reads the raw stream untouched (a JSON body parser running first
-is the classic way signature verification breaks), tested end-to-end
-over real HTTP.
+```bash
+npm install && npm test
+```
 
-## Restart is a delivery too
+Expected output ends with `30/30 PASS` (full capture in
+`TEST-OUTPUT.txt`). What was actually tested:
 
-Deploys restart your receiver, and Sanity's retry schedule does not
-care. With an in-memory store, the first redelivery after a restart
-looks brand new and applies again — the exact duplicate this guide
-exists to prevent, scheduled by your own deploy pipeline. That is why
-the store is an interface, not a map buried in the handler: in-memory
-for a demo, SQLite (`store.js`) for a single-process service that must
-remember across restarts, Postgres unique constraint when several
-processes share the work. The handler logic — verify, freshness,
-dedupe, record-after-success, stale-revision guard — never changes;
-only where the memory lives does.
+| Test | Expected behaviour | Actual result |
+|---|---|---|
+| Valid delivery | Applied once | PASS |
+| Redelivery, same `_id@_rev` | 200 no-op | PASS |
+| New revision | Applied | PASS |
+| Tampered body / missing signature | 401 | PASS |
+| Stale timestamp (replay) | 401 | PASS |
+| Re-serialized JSON | Signature fails, 401 | PASS |
+| Same key, different payload | 409 | PASS |
+| 20 concurrent deliveries | One apply | PASS |
+| Apply throws, then redelivery | 500, then applies (not lost) | PASS |
+| Malformed JSON / missing `_rev` | 400, no crash | PASS |
+| Secret rotation (old + new) | Both verify | PASS |
+| Older revision arriving late | Skipped, newer content kept | PASS |
+| End-to-end HTTP (signed, duplicate, tampered) | Apply / no-op / 401 | PASS |
+| Restart with SQLite store | Redelivery still no-op, stale guard holds | PASS |
+| Two processes, same revision | One applies, other gets 503 | PASS |
+| Crashed claim, lease expired | Redelivery reclaims and applies | PASS |
+| Naive record-first handler (negative control) | Loses the update | PASS (failure reproduced) |
 
-## The crash window: claim first, with a lease
+Duplicates are normal traffic, so count them in production: deliveries
+received, applied, and deduplicated. Received minus applied should
+roughly equal deduplicated; if applied ever exceeds distinct
+revisions, your gate has a hole. Log `_id`, `_rev`, and the gate
+decision on every delivery — when an editor asks "why didn't my change
+sync?", that log is the answer in one grep.
 
-Record-after-success has one remaining hole: two processes can both
-pass the dedupe check before either records, and a process can crash
-after claiming work but before finishing it. The durable store closes
-both with a pending claim. Before applying, the receiver atomically
-inserts a `pending` claim for `_id@_rev`; exactly one process wins.
-Losers get a retryable 503 — not a no-op, because the winner might
-still fail — and Sanity's redelivery lands after the winner either
-completes the claim (`done`, future copies are no-ops) or releases it
-on failure. If the winner crashes mid-apply, its claim carries a
-lease: after it expires, the next redelivery reclaims the key and
-applies, instead of the update being blocked forever by a dead
-process. One honesty note: if the crash happens after the downstream
-write but before the claim completes, the reclaimed redelivery applies
-again — no receiver-side protocol can make an external write atomic,
-so the downstream write itself should still be idempotent. The lease
-narrows the window to that single instant; it does not pretend to
-erase it.
+## Troubleshooting
+
+### Problem: every legitimate delivery fails verification
+
+Error: `401 invalid signature` on deliveries you know Sanity sent.
+
+Cause: a framework parsed the JSON first and something re-serialized
+it. Whitespace or key order changed, so the HMAC changed.
+
+Diagnosis: check whether a JSON body parser runs before your handler.
+The test "re-serialized JSON fails raw-body verify" reproduces this
+exactly: the same payload, pretty-printed, fails verification.
+
+Solution: read the body as raw text, verify, then parse — as
+`server.js` does with the untouched request stream.
+
+Verification: `npm test` shows the re-serialized case rejected and the
+raw case applied.
+
+### Problem: an update never reached the index, but logs look healthy
+
+Error: none. That is the problem.
+
+Cause: the dedupe key was recorded before applying, the apply threw,
+and the redelivery returned 200 as a "duplicate".
+
+Diagnosis: compare applied count against distinct revisions received.
+The negative-control test reproduces the loss with a naive handler.
+
+Solution: record only after a successful apply; return a retryable
+500 on failure so the redelivery does the work.
+
+Verification: "apply failure returns retryable 500" and "redelivery
+after failure applies (not lost)" pass.
+
+### Problem: stale content after a fast sequence of edits
+
+Cause: revisions arrived out of order and the older one applied last.
+
+Solution: include `_updatedAt` in the projection and skip revisions
+older than the newest applied.
+
+Verification: "older revision arriving late is stale-noop, not
+applied" passes.
+
+## Limitations
+
+- No live Sanity project was connected in testing; deliveries were
+  signed locally with a test secret. The signing scheme and helper are
+  Sanity's official ones, but a real project round-trip is unproven
+  here and stated as such.
+- SQLite is single-writer: right for one process, wrong for several.
+  Multi-process needs the database-arbitrated claim above.
+- If a crash happens after the downstream write but before the claim
+  completes, the reclaimed redelivery applies again. No receiver-side
+  protocol can make an external write atomic, so the downstream write
+  itself should still be idempotent. The lease narrows the window to
+  that single instant; it does not erase it.
+- Equal `_updatedAt` values cannot be ordered; both revisions apply.
+
+## Conclusion
+
+At-least-once delivery is a feature; idempotent handlers are how you
+collect on it. Verify on the raw body, reject stale timestamps, dedupe
+on `_id@_rev`, record only after success, skip out-of-order revisions,
+and persist the claim — then a repeat, a reorder, or your own deploy
+restart stops being an incident. Clone the repo, run `npm test`, and
+point a real GROQ-powered webhook at `server.js` to watch a publish
+flow through all the gates.
+
+## References
+
+- `@sanity/webhook` toolkit documentation: https://github.com/sanity-io/webhook-toolkit/blob/HEAD/README.md
+- Sample source and tests: https://github.com/Sisca876/sanity-webhook-sync
