@@ -127,6 +127,34 @@ r = await receiveDurable(durableOlder, await sign(durableOlder))
 check('after restart, stale-revision guard still holds', r.result === 'stale-revision-noop' && appliedDurable.length === 1)
 store.close()
 
+// --- pending-claim lease: crash window + two processes, one store ---
+const claimDb = join(mkdtempSync(join(tmpdir(), 'sanity-claim-')), 'claims.db')
+const claimStore = createSqliteStore(claimDb)
+const appliedClaim = []
+const receiveClaim = createReceiver({secret, store: claimStore, leaseMs: 1000, apply: async p => appliedClaim.push(p)})
+const claimBody = JSON.stringify({_id: 'post-11', _type: 'post', _rev: 'rev1', title: 'Claimed'})
+claimStore.claim('post-11@rev1', claimBody, Date.now(), 1000) // another process holds it
+r = await receiveClaim(claimBody, await sign(claimBody))
+check('fresh pending claim returns retryable 503, no double-apply', r.status === 503 && appliedClaim.length === 0)
+claimStore.claim('post-12@rev1', JSON.stringify({_id: 'post-12', _type: 'post', _rev: 'rev1', title: 'Orphaned'}), Date.now() - 60_000, 1000)
+const orphanBody = JSON.stringify({_id: 'post-12', _type: 'post', _rev: 'rev1', title: 'Orphaned'})
+r = await receiveClaim(orphanBody, await sign(orphanBody))
+check('expired claim (crashed winner) is reclaimed and applied', r.result === 'applied' && appliedClaim.length === 1)
+let releaseApply
+const slowStore = createSqliteStore(join(mkdtempSync(join(tmpdir(), 'sanity-claim2-')), 'c.db'))
+const appliedSlow = []
+const receiveSlow = createReceiver({secret, store: slowStore, apply: p => new Promise(res => { releaseApply = () => { appliedSlow.push(p); res() } })})
+const receivePeer = createReceiver({secret, store: slowStore, apply: async p => appliedSlow.push(p)})
+const slowBody = JSON.stringify({_id: 'post-13', _type: 'post', _rev: 'rev1', title: 'Two processes'})
+const slowPromise = receiveSlow(slowBody, await sign(slowBody))
+await new Promise(res => setTimeout(res, 50))
+r = await receivePeer(slowBody, await sign(slowBody))
+check('second process gets 503 while first applies', r.status === 503 && appliedSlow.length === 0)
+releaseApply()
+r = await slowPromise
+check('first process completes exactly once', r.result === 'applied' && appliedSlow.length === 1)
+slowStore.close(); claimStore.close()
+
 // --- negative control: the naive record-before-apply handler loses updates ---
 const naiveSeen = new Set(), naiveApplied = []
 let naiveFail = true

@@ -4,7 +4,7 @@ import {isValidSignature, decodeSignatureHeader} from '@sanity/webhook'
 // Dedupe key: document _id + _rev from the GROQ projection payload, so a
 // redelivery of the same revision is a no-op while a new revision applies.
 // `secret` may be an array during secret rotation: any listed secret verifies.
-export function createReceiver({secret, apply, maxAgeMs = 5 * 60 * 1000, now = () => Date.now(), store}) {
+export function createReceiver({secret, apply, maxAgeMs = 5 * 60 * 1000, leaseMs = 30 * 1000, now = () => Date.now(), store}) {
   const secrets = Array.isArray(secret) ? secret : [secret]
   // Dedupe state: in-memory by default; pass a durable store (store.js,
   // SQLite) so seen keys and newest-applied timestamps survive restarts.
@@ -42,6 +42,15 @@ export function createReceiver({secret, apply, maxAgeMs = 5 * 60 * 1000, now = (
     }
     const updatedAt = Date.parse(payload._updatedAt)
     const run = async () => {
+      // Durable claim (when the store supports it): one process wins,
+      // others get a retryable 503 instead of double-applying; a claim
+      // orphaned by a crash is reclaimable once its lease expires.
+      if (store?.claim) {
+        const claim = store.claim(key, rawBody, now(), leaseMs)
+        if (claim === 'done') return {status: 200, result: 'duplicate-noop'}
+        if (claim === 'conflict') return {status: 409, result: 'key-reuse-different-payload'}
+        if (claim === 'pending') return {status: 503, result: 'apply-in-progress-retryable'}
+      }
       // Out-of-order guard: at-least-once delivery can also reorder. An
       // older revision arriving after a newer one must not overwrite it.
       // 200 (not an error) so Sanity stops retrying a delivery we
@@ -49,6 +58,7 @@ export function createReceiver({secret, apply, maxAgeMs = 5 * 60 * 1000, now = (
       // without it we cannot order revisions and apply as before.
       if (!Number.isNaN(updatedAt) && updatedAt < (lastAppliedAt.get(payload._id) ?? -Infinity)) {
         seen.set(key, rawBody)
+        store?.complete?.(key)
         return {status: 200, result: 'stale-revision-noop'}
       }
       try {
@@ -56,9 +66,11 @@ export function createReceiver({secret, apply, maxAgeMs = 5 * 60 * 1000, now = (
       } catch {
         // Do NOT record the key: recording before a successful apply would
         // turn the redelivery into a no-op and lose the update forever.
+        store?.release?.(key)
         return {status: 500, result: 'apply-failed-retryable'}
       }
       seen.set(key, rawBody)
+      store?.complete?.(key)
       if (!Number.isNaN(updatedAt)) {
         lastAppliedAt.set(payload._id, Math.max(updatedAt, lastAppliedAt.get(payload._id) ?? -Infinity))
       }

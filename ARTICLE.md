@@ -183,3 +183,23 @@ remember across restarts, Postgres unique constraint when several
 processes share the work. The handler logic — verify, freshness,
 dedupe, record-after-success, stale-revision guard — never changes;
 only where the memory lives does.
+
+## The crash window: claim first, with a lease
+
+Record-after-success has one remaining hole: two processes can both
+pass the dedupe check before either records, and a process can crash
+after claiming work but before finishing it. The durable store closes
+both with a pending claim. Before applying, the receiver atomically
+inserts a `pending` claim for `_id@_rev`; exactly one process wins.
+Losers get a retryable 503 — not a no-op, because the winner might
+still fail — and Sanity's redelivery lands after the winner either
+completes the claim (`done`, future copies are no-ops) or releases it
+on failure. If the winner crashes mid-apply, its claim carries a
+lease: after it expires, the next redelivery reclaims the key and
+applies, instead of the update being blocked forever by a dead
+process. One honesty note: if the crash happens after the downstream
+write but before the claim completes, the reclaimed redelivery applies
+again — no receiver-side protocol can make an external write atomic,
+so the downstream write itself should still be idempotent. The lease
+narrows the window to that single instant; it does not pretend to
+erase it.
