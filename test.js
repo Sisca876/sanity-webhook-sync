@@ -1,6 +1,10 @@
 import {encodeSignatureHeader} from '@sanity/webhook'
 import {createReceiver} from './handler.js'
 import {createWebhookServer} from './server.js'
+import {createSqliteStore} from './store.js'
+import {mkdtempSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 
 const secret = 'test-secret'
 let applied = []
@@ -104,6 +108,39 @@ check('HTTP redelivery is duplicate-noop', hr.json.result === 'duplicate-noop' &
 hr = await post(httpBody.replace('Over HTTP', 'Tampered!'), await sign(httpBody))
 check('HTTP tampered body rejected 401', hr.status === 401 && appliedHttp.length === 1)
 server.close()
+
+// --- durability: dedupe state survives a process restart (SQLite store) ---
+const dbPath = join(mkdtempSync(join(tmpdir(), 'sanity-sync-')), 'seen.db')
+const appliedDurable = []
+let store = createSqliteStore(dbPath)
+let receiveDurable = createReceiver({secret, store, apply: async p => appliedDurable.push(p)})
+const durableBody = JSON.stringify({_id: 'post-8', _type: 'post', _rev: 'revB', _updatedAt: '2026-12-27T12:05:00Z', title: 'Durable'})
+r = await receiveDurable(durableBody, await sign(durableBody))
+check('durable store: first delivery applied', r.result === 'applied' && appliedDurable.length === 1)
+store.close() // simulate restart: new store + receiver, same file
+store = createSqliteStore(dbPath)
+receiveDurable = createReceiver({secret, store, apply: async p => appliedDurable.push(p)})
+r = await receiveDurable(durableBody, await sign(durableBody))
+check('after restart, redelivery is still duplicate-noop', r.result === 'duplicate-noop' && appliedDurable.length === 1)
+const durableOlder = JSON.stringify({_id: 'post-8', _type: 'post', _rev: 'revA', _updatedAt: '2026-12-27T12:00:00Z', title: 'Older, after restart'})
+r = await receiveDurable(durableOlder, await sign(durableOlder))
+check('after restart, stale-revision guard still holds', r.result === 'stale-revision-noop' && appliedDurable.length === 1)
+store.close()
+
+// --- negative control: the naive record-before-apply handler loses updates ---
+const naiveSeen = new Set(), naiveApplied = []
+let naiveFail = true
+const naiveReceive = async payload => {
+  const key = `${payload._id}@${payload._rev}`
+  if (naiveSeen.has(key)) return 'duplicate-noop'
+  naiveSeen.add(key) // recorded BEFORE apply: the trap
+  if (naiveFail) { naiveFail = false; throw new Error('downstream down') }
+  naiveApplied.push(payload); return 'applied'
+}
+const naivePayload = {_id: 'post-10', _rev: 'rev1', title: 'Lost by naive'}
+await naiveReceive(naivePayload).catch(() => {})
+check('negative control: naive handler loses the update on redelivery',
+  await naiveReceive(naivePayload) === 'duplicate-noop' && naiveApplied.length === 0)
 
 console.log(`${pass}/${pass + fail} PASS`)
 process.exit(fail ? 1 : 0)

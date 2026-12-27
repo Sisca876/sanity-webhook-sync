@@ -75,19 +75,25 @@ while you roll the webhook config, then drop the old one.
 
 ## Honest limits
 
-The sample's dedupe store is an in-memory map: single process, gone on
-restart. Production needs the database to arbitrate — a unique
-constraint on `(_id, _rev)`, insert-first, apply only if your insert
-won. The sample also uses a local test secret and no live Sanity
+The default dedupe store is an in-memory map: single process, gone on
+restart. The repo also ships `store.js`, a durable store on Node's
+built-in SQLite (`node:sqlite`, no extra dependency) behind the same
+interface — seen keys and newest-applied timestamps survive a restart,
+and three tests prove it by closing and reopening the store. SQLite is
+single-writer, so multi-process production still needs the database to
+arbitrate — a unique constraint on `(_id, _rev)`, insert-first, apply
+only if your insert won. The sample also uses a local test secret and no live Sanity
 project; wire your real secret from sanity.io/manage, keep it out of
 git, and point a real GROQ-powered webhook at the handler to watch a
 publish flow through all three gates.
 
-Fifteen tests cover the path: valid delivery, redelivery no-op, new
+Twenty-six tests cover the path: valid delivery, redelivery no-op, new
 revision, tampered body, stale timestamp, missing signature,
 re-serialized JSON, key conflict, the concurrent burst, apply-failure
 retry, malformed JSON, a projection missing `_rev`, and secret
-rotation. Run them with `npm install && npm test`.
+rotation, out-of-order revisions, end-to-end HTTP, and restart
+durability, and a negative control proving the naive
+record-before-apply handler really does lose the update. Run them with `npm install && npm test`.
 
 ## The production store: let the database arbitrate
 
@@ -164,3 +170,16 @@ The repo also ships `server.js`: a dependency-free Node HTTP receiver
 that reads the raw stream untouched (a JSON body parser running first
 is the classic way signature verification breaks), tested end-to-end
 over real HTTP.
+
+## Restart is a delivery too
+
+Deploys restart your receiver, and Sanity's retry schedule does not
+care. With an in-memory store, the first redelivery after a restart
+looks brand new and applies again — the exact duplicate this guide
+exists to prevent, scheduled by your own deploy pipeline. That is why
+the store is an interface, not a map buried in the handler: in-memory
+for a demo, SQLite (`store.js`) for a single-process service that must
+remember across restarts, Postgres unique constraint when several
+processes share the work. The handler logic — verify, freshness,
+dedupe, record-after-success, stale-revision guard — never changes;
+only where the memory lives does.

@@ -4,11 +4,16 @@ import {isValidSignature, decodeSignatureHeader} from '@sanity/webhook'
 // Dedupe key: document _id + _rev from the GROQ projection payload, so a
 // redelivery of the same revision is a no-op while a new revision applies.
 // `secret` may be an array during secret rotation: any listed secret verifies.
-export function createReceiver({secret, apply, maxAgeMs = 5 * 60 * 1000, now = () => Date.now()}) {
+export function createReceiver({secret, apply, maxAgeMs = 5 * 60 * 1000, now = () => Date.now(), store}) {
   const secrets = Array.isArray(secret) ? secret : [secret]
-  const seen = new Map() // key -> rawBody, recorded only after a successful apply
+  // Dedupe state: in-memory by default; pass a durable store (store.js,
+  // SQLite) so seen keys and newest-applied timestamps survive restarts.
+  const seenMap = new Map(), lastMap = new Map()
+  const seen = store ?? {get: k => seenMap.get(k), set: (k, v) => seenMap.set(k, v)}
+  const lastAppliedAt = store
+    ? {get: id => store.getLastApplied(id), set: (id, ms) => store.setLastApplied(id, ms)}
+    : {get: id => lastMap.get(id), set: (id, ms) => lastMap.set(id, ms)}
   const inFlight = new Map() // key -> promise, collapses concurrent copies
-  const lastAppliedAt = new Map() // _id -> _updatedAt ms of newest applied revision
   const docQueue = new Map() // _id -> promise chain, serializes revisions per document
   return async function receive(rawBody, signatureHeader) {
     if (!signatureHeader) return {status: 401, reason: 'missing signature'}
@@ -24,7 +29,7 @@ export function createReceiver({secret, apply, maxAgeMs = 5 * 60 * 1000, now = (
     try { payload = JSON.parse(rawBody) } catch { return {status: 400, reason: 'malformed JSON'} }
     if (!payload._id || !payload._rev) return {status: 400, reason: 'projection must include _id and _rev'}
     const key = `${payload._id}@${payload._rev}`
-    if (seen.has(key)) {
+    if (seen.get(key) !== undefined) {
       return seen.get(key) === rawBody
         ? {status: 200, result: 'duplicate-noop'}
         : {status: 409, result: 'key-reuse-different-payload'}
