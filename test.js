@@ -1,5 +1,6 @@
 import {encodeSignatureHeader} from '@sanity/webhook'
 import {createReceiver} from './handler.js'
+import {createWebhookServer} from './server.js'
 
 const secret = 'test-secret'
 let applied = []
@@ -69,6 +70,40 @@ const receiveRot = createReceiver({secret: ['old-secret', secret], apply: async 
 const body5 = JSON.stringify({_id: 'post-4', _type: 'post', _rev: 'rev1', title: 'Rotated'})
 r = await receiveRot(body5, await encodeSignatureHeader(body5, Date.now(), 'old-secret'))
 check('secret rotation: old secret still verifies', r.result === 'applied')
+
+// --- out-of-order revisions must not overwrite newer content ---
+const applied3 = []
+const receive3 = createReceiver({secret, apply: async p => applied3.push(p)})
+const newer = JSON.stringify({_id: 'post-5', _type: 'post', _rev: 'revB', _updatedAt: '2026-12-27T10:05:00Z', title: 'Newer'})
+r = await receive3(newer, await sign(newer))
+check('newer revision applied', r.result === 'applied' && applied3.length === 1)
+const older = JSON.stringify({_id: 'post-5', _type: 'post', _rev: 'revA', _updatedAt: '2026-12-27T10:00:00Z', title: 'Older, arrived late'})
+r = await receive3(older, await sign(older))
+check('older revision arriving late is stale-noop, not applied', r.result === 'stale-revision-noop' && applied3.length === 1)
+const sameTs = JSON.stringify({_id: 'post-5', _type: 'post', _rev: 'revC', _updatedAt: '2026-12-27T10:05:00Z', title: 'Same timestamp'})
+r = await receive3(sameTs, await sign(sameTs))
+check('equal _updatedAt different _rev still applies', r.result === 'applied' && applied3.length === 2)
+const noTs = JSON.stringify({_id: 'post-6', _type: 'post', _rev: 'rev1', title: 'No _updatedAt in projection'})
+r = await receive3(noTs, await sign(noTs))
+check('missing _updatedAt still applies (ordering unavailable)', r.result === 'applied')
+
+// --- end-to-end over real HTTP: raw body in, status out ---
+const appliedHttp = []
+const server = createWebhookServer({secret, apply: async p => appliedHttp.push(p)})
+await new Promise(r => server.listen(0, r))
+const url = `http://127.0.0.1:${server.address().port}/webhook`
+const post = async (body, sig) => {
+  const res = await fetch(url, {method: 'POST', headers: {'sanity-webhook-signature': sig}, body})
+  return {status: res.status, json: await res.json()}
+}
+const httpBody = JSON.stringify({_id: 'post-7', _type: 'post', _rev: 'rev1', _updatedAt: '2026-12-27T11:00:00Z', title: 'Over HTTP'})
+let hr = await post(httpBody, await sign(httpBody))
+check('HTTP signed delivery applied', hr.status === 200 && hr.json.result === 'applied' && appliedHttp.length === 1)
+hr = await post(httpBody, await sign(httpBody))
+check('HTTP redelivery is duplicate-noop', hr.json.result === 'duplicate-noop' && appliedHttp.length === 1)
+hr = await post(httpBody.replace('Over HTTP', 'Tampered!'), await sign(httpBody))
+check('HTTP tampered body rejected 401', hr.status === 401 && appliedHttp.length === 1)
+server.close()
 
 console.log(`${pass}/${pass + fail} PASS`)
 process.exit(fail ? 1 : 0)

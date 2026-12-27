@@ -8,6 +8,8 @@ export function createReceiver({secret, apply, maxAgeMs = 5 * 60 * 1000, now = (
   const secrets = Array.isArray(secret) ? secret : [secret]
   const seen = new Map() // key -> rawBody, recorded only after a successful apply
   const inFlight = new Map() // key -> promise, collapses concurrent copies
+  const lastAppliedAt = new Map() // _id -> _updatedAt ms of newest applied revision
+  const docQueue = new Map() // _id -> promise chain, serializes revisions per document
   return async function receive(rawBody, signatureHeader) {
     if (!signatureHeader) return {status: 401, reason: 'missing signature'}
     let valid = false
@@ -33,7 +35,17 @@ export function createReceiver({secret, apply, maxAgeMs = 5 * 60 * 1000, now = (
         ? {status: 200, result: 'duplicate-noop'}
         : first
     }
-    const attempt = (async () => {
+    const updatedAt = Date.parse(payload._updatedAt)
+    const run = async () => {
+      // Out-of-order guard: at-least-once delivery can also reorder. An
+      // older revision arriving after a newer one must not overwrite it.
+      // 200 (not an error) so Sanity stops retrying a delivery we
+      // deliberately skip. Needs _updatedAt in the GROQ projection;
+      // without it we cannot order revisions and apply as before.
+      if (!Number.isNaN(updatedAt) && updatedAt < (lastAppliedAt.get(payload._id) ?? -Infinity)) {
+        seen.set(key, rawBody)
+        return {status: 200, result: 'stale-revision-noop'}
+      }
       try {
         await apply(payload)
       } catch {
@@ -42,8 +54,15 @@ export function createReceiver({secret, apply, maxAgeMs = 5 * 60 * 1000, now = (
         return {status: 500, result: 'apply-failed-retryable'}
       }
       seen.set(key, rawBody)
+      if (!Number.isNaN(updatedAt)) {
+        lastAppliedAt.set(payload._id, Math.max(updatedAt, lastAppliedAt.get(payload._id) ?? -Infinity))
+      }
       return {status: 200, result: 'applied'}
-    })()
+    }
+    // Serialize per document so the stale check sees completed applies,
+    // even when two different revisions arrive concurrently.
+    const attempt = (docQueue.get(payload._id) ?? Promise.resolve()).then(run, run)
+    docQueue.set(payload._id, attempt)
     inFlight.set(key, attempt)
     try { return await attempt } finally { inFlight.delete(key) }
   }

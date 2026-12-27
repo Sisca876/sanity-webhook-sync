@@ -143,3 +143,24 @@ projection should carry only what the handler needs. The three gates
 are what make the receiving side safe to retry, redeploy, and scale
 past one process. At-least-once delivery is a feature; idempotent
 handlers are how you collect on it.
+
+## Duplicates are not the only disorder: revisions can arrive out of order
+
+At-least-once delivery can also reorder. If revision B (10:05) lands
+before revision A (10:00), dedupe alone happily applies A second and
+your index now serves stale content with no error anywhere. The fix
+needs one more field in the GROQ projection — `_updatedAt` — and one
+rule: track the newest applied `_updatedAt` per document, and skip
+(with 200, so Sanity stops retrying) any revision older than it.
+Equal timestamps still apply, because `_rev` differs and ordering
+within the same second is unknowable; a missing `_updatedAt` applies
+as before, because a projection you cannot order should degrade to
+dedupe-only, not to dropping content. Serialize handling per
+document so the stale check always sees completed applies, even when
+two revisions arrive concurrently. In production the same rule is a
+conditional update: `... WHERE document_id = $1 AND updated_at <= $2`.
+
+The repo also ships `server.js`: a dependency-free Node HTTP receiver
+that reads the raw stream untouched (a JSON body parser running first
+is the classic way signature verification breaks), tested end-to-end
+over real HTTP.
